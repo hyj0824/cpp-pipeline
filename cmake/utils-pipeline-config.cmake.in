@@ -1,0 +1,10 @@
+@PACKAGE_INIT@
+
+# 这个包是 header-only 的 INTERFACE 目标，但它依赖 Threads::Threads，
+# 所以必须把依赖一起带出来（否则下游链接时找不到 Threads::Threads）
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/utils-pipeline-targets.cmake")
+
+check_required_components(utils-pipeline)

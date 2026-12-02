@@ -23,7 +23,8 @@ struct alignas(64) NodeStats {
 
   std::atomic<std::uint64_t> processed{0};  // 从上游取走的元素数
   std::atomic<std::uint64_t> emitted{0};    // 向下游投递的元素数
-  std::atomic<std::uint64_t> dropped{0};    // 被过滤掉的元素数
+  std::atomic<std::uint64_t> dropped{0};    // 被丢弃的元素数（过滤 + skip + 溢出）
+  std::atomic<std::uint64_t> overflow_events{0};  // 队列满被溢出策略触发的次数
   // 线程存活时长（含各种等待），收尾时写入一次；配合 started_ns 支持运行中观测
   std::atomic<std::uint64_t> active_ns{0};
   std::atomic<std::uint64_t> started_ns{0};  // 0 = 未启动或已结束
@@ -49,6 +50,10 @@ struct alignas(64) NodeStats {
     }
     emitted.store(emitted.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
   }
+  void bump_overflow(std::uint64_t n = 1) noexcept {
+    overflow_events.store(overflow_events.load(std::memory_order_relaxed) + n,
+                          std::memory_order_relaxed);
+  }
   void bump_dropped(std::uint64_t n = 1) noexcept {
     if constexpr (!kStatsEnabled) {
       (void)n;
@@ -64,6 +69,7 @@ struct NodeSnapshot {
   std::uint64_t processed = 0;
   std::uint64_t emitted = 0;
   std::uint64_t dropped = 0;
+  std::uint64_t overflow_events = 0;
   double busy_ms = 0.0;  // 用户代码耗时（已剔除等待队列的时间）
   double blocked_ms = 0.0;
   double starved_ms = 0.0;
@@ -78,6 +84,10 @@ class Stats {
  public:
   std::vector<NodeSnapshot> nodes;  // 按流水线顺序排列
   double wall_ms = 0.0;             // 整条流水线从启动到全部线程退出的墙钟时间
+  // 看门狗心跳救回来的次数：>0 说明发生过"门控漏发 notify"（极小概率），
+  // 是"等待策略是否健康"的自检指标（见 README「等待策略」）
+  std::uint64_t stall_recoveries = 0;
+  bool stalled = false;  // 看门狗已判定卡死（此时 PipelineState 已 abort，wait() 将抛 StallError）
   std::uint64_t produced = 0;       // 源节点产出的元素数（稳定的“吞吐单位”）
   std::uint64_t consumed = 0;       // 末端节点消费的单位数（Batch 之后单位是批）
 
@@ -136,6 +146,9 @@ class Stats {
     }
 
     os << std::string(w_name + 8 * w_num, '-') << '\n';
+    if (stall_recoveries > 0) {
+      os << "看门狗心跳救回 " << stall_recoveries << " 次（门控漏发 notify，已自愈）\n";
+    }
     if constexpr (!kStatsEnabled) {
       os << "注意: 统计埋点已关闭（UTILS_PIPELINE_NO_STATS），各节点数值均为 0，只有墙钟时间有效\n";
     }

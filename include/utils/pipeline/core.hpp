@@ -43,8 +43,9 @@ class PipelineState : public std::enable_shared_from_this<PipelineState> {
 
   // 流水线内部队列：严格串联 ⇒ 单进单出，用无锁 SPSC
   template <class T>
-  std::shared_ptr<Channel<T>> make_channel(std::size_t capacity) {
-    auto channel = std::make_shared<Channel<T>>(capacity);
+  std::shared_ptr<Channel<T>> make_channel(std::size_t capacity,
+                                           Overflow policy = Overflow::Block) {
+    auto channel = std::make_shared<Channel<T>>(capacity, policy);
     std::lock_guard lock(m_);
     channels_.push_back(channel);
     return channel;
@@ -65,17 +66,43 @@ class PipelineState : public std::enable_shared_from_this<PipelineState> {
 
   [[nodiscard]] bool failed() const noexcept { return failed_.load(std::memory_order_relaxed); }
 
+  // 看门狗用：翻转所有队列的心跳位，把睡着的等待者全部叫醒。
+  // 无超时等待的正确性不依赖 notify，但门控是启发式的、极小概率会漏发；
+  // 心跳是那种情况的兜底（值一定变化 → 等待者醒来重查谓词）。
+  void heartbeat() noexcept {
+    std::vector<std::shared_ptr<ChannelBase>> channels;
+    {
+      std::lock_guard lock(m_);
+      channels = channels_;
+    }
+    for (auto& channel : channels) channel->heartbeat();
+  }
+
   void rethrow_if_failed() const {
     if (error_) std::rethrow_exception(error_);
   }
 
   [[nodiscard]] std::shared_ptr<PipelineState> shared() noexcept { return shared_from_this(); }
 
+  // 这条流水线的输入是否来自外部投喂（make_channel_source）。看门狗据此区分
+  // "等外部数据"的合法空闲与"自驱动流水线却毫无进展"的异常。
+  void mark_external_input() noexcept { external_input_.store(true, std::memory_order_relaxed); }
+  [[nodiscard]] bool external_input() const noexcept {
+    return external_input_.load(std::memory_order_relaxed);
+  }
+
  private:
   std::mutex m_;
   std::vector<std::shared_ptr<ChannelBase>> channels_;
   std::exception_ptr error_;
   std::atomic<bool> failed_{false};
+  std::atomic<bool> external_input_{false};
+};
+
+// 看门狗判定"卡死"时抛出的异常：带诊断信息（哪个节点在空转、各队列水位等）
+class StallError : public std::runtime_error {
+ public:
+  explicit StallError(std::string detail) : std::runtime_error(std::move(detail)) {}
 };
 
 // ---------------------------------------------------------------------------
@@ -90,8 +117,23 @@ class ProducerCtx {
 
   // 向下游投递一个元素；返回 false 表示下游已关闭（应尽快退出）。
   bool emit(Out value) {
+    if (out_->push(std::move(value))) {
+      stats_->bump_emitted();
+      return true;
+    }
+    // push 返回 false 只有两种：下游关闭（停机）或 Overflow::Drop 丢了这一条
+    // （丢弃计数由通道按策略直接记入本节点统计，这里不重复计）
+    return !(out_->closed() || out_->aborted());
+  }
+
+  // 非阻塞投递：队列满（或下游已关闭）就返回 false，由调用方决定丢弃/重试。
+  // 典型用法：`if (!ctx.try_emit(frame)) ctx.stats().bump_dropped();` —— 源侧"丢最新"。
+  // 注意：只有真正入队成功才计入 emitted（与 emit 的 "关闭时也计数" 不同，
+  // 因为 try_emit 的失败在正常运行时是常态，计进 emitted 会误导）。
+  bool try_emit(Out value) {
+    if (!out_->try_push(std::move(value))) return false;
     stats_->bump_emitted();
-    return out_->push(std::move(value));
+    return true;
   }
 
   [[nodiscard]] bool cancelled() const noexcept { return out_->closed() || state_->failed(); }
@@ -119,6 +161,27 @@ class ConsumerCtx {
     if (value.has_value()) stats_->bump_processed();
     return value;
   }
+
+  // 非阻塞取数：队列暂时空（或已结束）就返回 nullopt，不等待。
+  // 典型用法：ctx.next() 阻塞取第一条，再 try_next() 抽干到最新（配合 skip 更省）。
+  std::optional<In> try_next() {
+    std::optional<In> value = in_->try_pop();
+    if (value.has_value()) stats_->bump_processed();
+    return value;
+  }
+
+  // 看队头但**不取走**（零拷贝）：用来"先看再决定"。引用在下一次 next()/try_next()/skip() 后失效。
+  [[nodiscard]] const In* peek() { return in_->peek(); }
+
+  // 丢弃前 n 条（不看内容、不移动值），自动计入 dropped；返回实际丢弃条数。
+  std::size_t skip(std::size_t n) {
+    const std::size_t done = in_->skip(n);
+    if (done > 0) stats_->bump_dropped(done);
+    return done;
+  }
+
+  // 队列里当前积压多少条（配合 skip 写"只保留最新"很方便）
+  [[nodiscard]] std::size_t available() const noexcept { return in_->size(); }
 
   [[nodiscard]] bool cancelled() const noexcept { return in_->closed() || state_->failed(); }
   [[nodiscard]] NodeStats& stats() noexcept { return *stats_; }
@@ -275,6 +338,9 @@ class NodeBase {
   [[nodiscard]] virtual NodeSnapshot snapshot() const = 0;
   // 线程是否已经退出（不需要先 join，供在线监控用）
   [[nodiscard]] virtual bool finished() const noexcept = 0;
+  // 看门狗用：该节点的"进展总量"（输入/输出队列两端索引之和）。
+  // 取自队列自身的索引字，零额外成本，且不依赖统计埋点是否开启。
+  [[nodiscard]] virtual std::uint64_t progress() const noexcept = 0;
 };
 
 namespace detail {
@@ -285,6 +351,7 @@ inline NodeSnapshot make_snapshot(const NodeStats& stats, const ChannelBase* que
   snap.processed = stats.processed.load(std::memory_order_relaxed);
   snap.emitted = stats.emitted.load(std::memory_order_relaxed);
   snap.dropped = stats.dropped.load(std::memory_order_relaxed);
+  snap.overflow_events = stats.overflow_events.load(std::memory_order_relaxed);
 
   const std::uint64_t started = stats.started_ns.load(std::memory_order_relaxed);
   const std::uint64_t active =
@@ -332,6 +399,7 @@ class TransformRunner final : public NodeBase {
     stats_.name = std::move(name);
     in_->set_pop_wait_counter(&stats_.starved_ns);
     out_->set_push_wait_counter(&stats_.blocked_ns);
+    out_->set_overflow_counters(&stats_.dropped, &stats_.overflow_events);
   }
 
   void start() override {
@@ -342,6 +410,9 @@ class TransformRunner final : public NodeBase {
   }
   [[nodiscard]] bool finished() const noexcept override {
     return thread_state_.load(std::memory_order_acquire) == 2;
+  }
+  [[nodiscard]] std::uint64_t progress() const noexcept override {
+    return (in_ != nullptr ? in_->progress() : 0) + (out_ != nullptr ? out_->progress() : 0);
   }
   void rename(std::string name) override { stats_.name = std::move(name); }
   [[nodiscard]] std::string_view name() const noexcept override { return stats_.name; }
@@ -386,6 +457,7 @@ class SourceRunner final : public NodeBase {
       : impl_(std::move(impl)), out_(std::move(out)), state_(std::move(state)) {
     stats_.name = std::move(name);
     out_->set_push_wait_counter(&stats_.blocked_ns);
+    out_->set_overflow_counters(&stats_.dropped, &stats_.overflow_events);
   }
 
   void start() override { thread_ = std::jthread([this] { body(); }); }
@@ -394,6 +466,9 @@ class SourceRunner final : public NodeBase {
   }
   [[nodiscard]] bool finished() const noexcept override {
     return thread_state_.load(std::memory_order_acquire) == 2;
+  }
+  [[nodiscard]] std::uint64_t progress() const noexcept override {
+    return out_->progress();
   }
   void rename(std::string name) override { stats_.name = std::move(name); }
   [[nodiscard]] std::string_view name() const noexcept override { return stats_.name; }
@@ -440,6 +515,9 @@ class SinkRunner final : public NodeBase {
   }
   [[nodiscard]] bool finished() const noexcept override {
     return thread_state_.load(std::memory_order_acquire) == 2;
+  }
+  [[nodiscard]] std::uint64_t progress() const noexcept override {
+    return in_->progress();
   }
   void rename(std::string name) override { stats_.name = std::move(name); }
   [[nodiscard]] std::string_view name() const noexcept override { return stats_.name; }

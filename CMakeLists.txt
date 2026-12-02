@@ -70,6 +70,8 @@ option(UTILS_PIPELINE_BUILD_BENCHMARKS "Build benchmarks" ${UTILS_PIPELINE_DEV_D
 if(UTILS_PIPELINE_BUILD_BENCHMARKS)
     file(GLOB UTILS_BENCH_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/*.cpp")
+    # 与成熟方案的对照基准需要外部依赖（Taskflow/TBB），单独开关，见文件末尾
+    list(FILTER UTILS_BENCH_SOURCES EXCLUDE REGEX "(vs_taskflow|vision_blocking)\\.cpp$")
     foreach(source IN LISTS UTILS_BENCH_SOURCES)
         get_filename_component(name "${source}" NAME_WE)
         add_executable(${name} "${source}")
@@ -125,3 +127,70 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/utils-pipeline-config.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/utils-pipeline-config-version.cmake"
     DESTINATION ${UTILS_PIPELINE_CMAKE_DIR})
+
+# ---------------------------------------------------------------------------
+# 对照基准：utils::pipeline vs 成熟方案（Taskflow / oneTBB）
+#
+# 需要外部依赖，且 Taskflow 默认要联网抓取，因此默认关闭：
+#   cmake -DUTILS_PIPELINE_BENCH_VS_TASKFLOW=ON ..
+#   cmake -DUTILS_PIPELINE_BENCH_VS_TASKFLOW=ON -DUTILS_PIPELINE_TASKFLOW_DIR=/path/to/taskflow ..
+# 产物：vs_taskflow（统计埋点开）、vs_taskflow_nostats（-DUTILS_PIPELINE_NO_STATS）
+# ---------------------------------------------------------------------------
+option(UTILS_PIPELINE_BENCH_VS_TASKFLOW "Build the Taskflow/TBB comparison benchmark" OFF)
+set(UTILS_PIPELINE_TASKFLOW_TAG "v4.1.0" CACHE STRING "Taskflow git tag to fetch")
+set(UTILS_PIPELINE_TASKFLOW_DIR "" CACHE PATH "Existing Taskflow source dir (skips the download)")
+
+if(UTILS_PIPELINE_BENCH_VS_TASKFLOW)
+    if(UTILS_PIPELINE_TASKFLOW_DIR)
+        set(UTILS_TASKFLOW_INCLUDE_DIR "${UTILS_PIPELINE_TASKFLOW_DIR}")
+    else()
+        include(FetchContent)
+        # SOURCE_SUBDIR 指向一个没有 CMakeLists.txt 的目录：只把源码取下来，
+        # 不把 Taskflow 自己的工程（测试/示例/全局 CMAKE_* 设置）拉进本工程
+        FetchContent_Declare(taskflow
+            GIT_REPOSITORY https://github.com/taskflow/taskflow.git
+            GIT_TAG ${UTILS_PIPELINE_TASKFLOW_TAG}
+            GIT_SHALLOW TRUE
+            SOURCE_SUBDIR doxygen)
+        FetchContent_MakeAvailable(taskflow)
+        set(UTILS_TASKFLOW_INCLUDE_DIR "${taskflow_SOURCE_DIR}")
+    endif()
+
+    if(NOT EXISTS "${UTILS_TASKFLOW_INCLUDE_DIR}/taskflow/taskflow.hpp")
+        message(FATAL_ERROR "Taskflow not found at ${UTILS_TASKFLOW_INCLUDE_DIR}")
+    endif()
+
+    add_library(utils_bench_taskflow INTERFACE)
+    target_include_directories(utils_bench_taskflow INTERFACE "${UTILS_TASKFLOW_INCLUDE_DIR}")
+
+    find_package(TBB QUIET COMPONENTS tbb)
+
+    foreach(variant IN ITEMS stats nostats)
+        if(variant STREQUAL "nostats")
+            set(UTILS_BENCH_NAME vs_taskflow_nostats)
+        else()
+            set(UTILS_BENCH_NAME vs_taskflow)
+        endif()
+        add_executable(${UTILS_BENCH_NAME} "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/vs_taskflow.cpp")
+        target_link_libraries(${UTILS_BENCH_NAME} PRIVATE utils::pipeline utils_bench_taskflow)
+        if(variant STREQUAL "nostats")
+            target_compile_definitions(${UTILS_BENCH_NAME} PRIVATE UTILS_PIPELINE_NO_STATS)
+        endif()
+        if(TBB_FOUND)
+            target_link_libraries(${UTILS_BENCH_NAME} PRIVATE TBB::tbb)
+            target_compile_definitions(${UTILS_BENCH_NAME} PRIVATE UTILS_BENCH_HAVE_TBB=1)
+        else()
+            message(STATUS "utils::pipeline: oneTBB not found, TBB engine disabled in benchmark")
+        endif()
+        if(NOT MSVC)
+            target_compile_options(${UTILS_BENCH_NAME} PRIVATE -O3 -Wall -Wextra -Wpedantic)
+        endif()
+    endforeach()
+
+    # 视觉/长任务形态（大载荷 + 阻塞阶段 + 多路流）：只需要 Taskflow
+    add_executable(vision_blocking "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/vision_blocking.cpp")
+    target_link_libraries(vision_blocking PRIVATE utils::pipeline utils_bench_taskflow)
+    if(NOT MSVC)
+        target_compile_options(vision_blocking PRIVATE -O3 -Wall -Wextra -Wpedantic)
+    endif()
+endif()

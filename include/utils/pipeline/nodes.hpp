@@ -65,6 +65,19 @@ struct WithOpts : WithName<Derived> {
   }
 
   [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+
+  // 队列满了怎么办（见 channel.hpp 的 Overflow）：Block(默认) / Throw / Drop / Conflate
+  Overflow overflow_policy_ = Overflow::Block;
+
+  Derived& overflow(Overflow policy) & {
+    overflow_policy_ = policy;
+    return *static_cast<Derived*>(this);
+  }
+  Derived&& overflow(Overflow policy) && {
+    overflow_policy_ = policy;
+    return std::move(*static_cast<Derived*>(this));
+  }
+  [[nodiscard]] Overflow overflow() const noexcept { return overflow_policy_; }
 };
 
 namespace detail {
@@ -112,6 +125,15 @@ std::size_t capacity_of(const A& adaptor) {
     return adaptor.capacity();
   } else {
     return default_capacity;
+  }
+}
+
+template <class A>
+Overflow overflow_of(const A& adaptor) {
+  if constexpr (requires { adaptor.overflow(); }) {
+    return adaptor.overflow();
+  } else {
+    return Overflow::Block;  // 裸自定义节点/源：默认阻塞背压
   }
 }
 
@@ -492,6 +514,8 @@ struct FromChannel {
   void run(SourceContext<T>& ctx) {
     // 等外部投喂的时间记为 starved（否则会被算进 busy，让统计看起来“本节点很忙”）
     channel->set_pop_wait_counter(&ctx.stats().starved_ns);
+    // 投喂边如果配了 Overflow::Conflate/Drop，丢弃同样记到本节点
+    channel->set_overflow_counters(&ctx.stats().dropped, &ctx.stats().overflow_events);
     while (auto item = channel->pop()) {
       if (!ctx.emit(std::move(*item))) return;
     }
